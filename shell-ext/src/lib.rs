@@ -12,14 +12,18 @@
 //! `*\shell` via `ExplorerCommandHandler`.  This works on the Windows build
 //! where static registry cascades do not render.
 
-use std::ffi::c_void;
+use std::ffi::{c_void, OsString};
+use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
 use windows::core::{implement, BOOL, GUID, HRESULT, Interface, PWSTR, Ref, Result as WinResult};
-use windows::Win32::Foundation::{E_NOINTERFACE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{E_NOINTERFACE, HMODULE, MAX_PATH, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     IClassFactory, IClassFactory_Impl, IBindCtx,
+};
+use windows::Win32::System::LibraryLoader::{
+    GetModuleFileNameW,
 };
 use windows::Win32::UI::Shell::{
     IEnumExplorerCommand, IEnumExplorerCommand_Impl,
@@ -36,9 +40,10 @@ pub const CLSID_FFCTX_COMMAND: GUID = GUID::from_values(
 );
 
 static LOCKS: AtomicU32 = AtomicU32::new(0);
+static DLL_HANDLE: AtomicU32 = AtomicU32::new(0);
 
-/// Append a diagnostic line to D:\ffmpeg-context-menu-converter\ffctx_shell.log.
-/// Every COM entry point logs so we can see exactly what Explorer calls.
+/// Append a diagnostic line beside the loaded DLL, falling back to the
+/// historical development log path if the DLL location cannot be determined.
 fn log_line(method: &str, detail: &str) {
     use std::io::Write;
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -54,14 +59,35 @@ fn log_line(method: &str, detail: &str) {
         method,
         detail
     );
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(r"D:\ffmpeg-context-menu-converter\ffctx_shell.log")
-    {
-        let _ = file.write_all(line.as_bytes());
-        let _ = file.flush();
+    let mut paths = Vec::new();
+    if let Some(dll) = dll_path() {
+        paths.push(dll.with_file_name("ffctx_shell.log"));
     }
+    paths.push(PathBuf::from(r"D:\ffmpeg-context-menu-converter\ffctx_shell.log"));
+    for path in paths {
+        if let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = file.write_all(line.as_bytes());
+            let _ = file.flush();
+            return;
+        }
+    }
+}
+
+fn dll_path() -> Option<PathBuf> {
+    let raw = DLL_HANDLE.load(Ordering::SeqCst);
+    if raw == 0 {
+        return None;
+    }
+    let mut buffer = vec![0u16; MAX_PATH as usize * 4];
+    let length = unsafe { GetModuleFileNameW(Some(HMODULE(raw as *mut c_void)), &mut buffer) };
+    if length == 0 || length as usize >= buffer.len() {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buffer[..length as usize])))
 }
 
 fn log_hr(method: &str, detail: &str, hr: HRESULT) {
@@ -236,26 +262,103 @@ impl CommandNode {
 
 }
 
-fn exe_path() -> PathBuf {
-    // This DLL runs inside explorer.exe, so current_exe() is Explorer — not
-    // our CLI.  The installer writes ffctx-exe-path.txt beside this DLL;
-    // prefer it over the legacy hard-coded development directory.
-    let fallback = || {
-        std::env::current_exe()
-            .ok()
-            .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
-            .unwrap_or_else(|| PathBuf::from(r"D:\ffmpeg-context-menu-converter"))
-            .join("ffctx-v1.0.0.exe")
+fn wide_string(value: &str) -> Vec<u16> {
+    value.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn registry_string(path: &str, value: &str) -> Option<String> {
+    use windows::Win32::System::Registry::{
+        RegCloseKey, RegOpenKeyExW, RegQueryValueExW, HKEY, HKEY_CURRENT_USER, KEY_READ,
+        REG_VALUE_TYPE, REG_SZ,
     };
-    let dll = std::env::current_exe()
-        .ok()
-        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
-        .unwrap_or_else(|| PathBuf::from(r"D:\ffmpeg-context-menu-converter"));
-    let marker = dll.join("ffctx-exe-path.txt");
-    match std::fs::read_to_string(&marker) {
-        Ok(text) if !text.trim().is_empty() => PathBuf::from(text.trim()),
-        _ => fallback(),
+    let mut key = HKEY::default();
+    let path = wide_string(path);
+    unsafe {
+        if RegOpenKeyExW(HKEY_CURRENT_USER, windows::core::PCWSTR(path.as_ptr()), Some(0), KEY_READ, &mut key).is_err() {
+            return None;
+        }
+        let mut value_name = wide_string(value);
+        let mut kind = REG_VALUE_TYPE(0);
+        let mut size = 0u32;
+        if RegQueryValueExW(
+            key,
+            windows::core::PCWSTR(value_name.as_ptr()),
+            None,
+            Some(&mut kind),
+            None,
+            Some(&mut size),
+        )
+        .is_err()
+            || kind != REG_SZ
+            || size == 0
+        {
+            let _ = RegCloseKey(key);
+            return None;
+        }
+        let mut bytes = vec![0u8; size as usize];
+        let result = RegQueryValueExW(
+            key,
+            windows::core::PCWSTR(value_name.as_mut_ptr()),
+            None,
+            None,
+            Some(bytes.as_mut_ptr()),
+            Some(&mut size),
+        );
+        let _ = RegCloseKey(key);
+        if result.is_err() {
+            return None;
+        }
+        let units = size as usize / 2;
+        if units == 0 {
+            return None;
+        }
+        let words: Vec<u16> = bytes
+            .chunks_exact(2)
+            .map(|chunk| u16::from_le_bytes([chunk[0], chunk[1]]))
+            .collect();
+        Some(OsString::from_wide(&words[..units.min(words.len())]).to_string_lossy().into_owned())
     }
+}
+
+fn registered_dll_path() -> Option<PathBuf> {
+    registry_string(
+        r"Software\Classes\CLSID\{7d4e8a31-9c62-4f1b-a3d8-526e1a9c3f07}\InprocServer32",
+        "",
+    )
+        .map(PathBuf::from)
+        .filter(|path| path.is_file())
+}
+
+fn exe_path() -> PathBuf {
+    // The shell extension runs inside explorer.exe, so current_exe() is not
+    // our CLI.  Use this DLL's own module path first, then the COM registry,
+    // and only then the historical development directory.
+    let install_dir = dll_path()
+        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+        .or_else(|| registered_dll_path().and_then(|path| path.parent().map(|parent| parent.to_path_buf())))
+        .unwrap_or_else(|| PathBuf::from(r"D:\ffmpeg-context-menu-converter"));
+    let marker = install_dir.join("ffctx-exe-path.txt");
+    let from_marker = std::fs::read_to_string(&marker)
+        .ok()
+        .map(|text| PathBuf::from(text.trim()))
+        .filter(|path| path.is_file());
+    from_marker.unwrap_or_else(|| install_dir.join("ffctx-v1.0.0.exe"))
+}
+
+fn command_display(command: &std::process::Command) -> String {
+    let mut parts = vec![command.get_program().to_string_lossy().into_owned()];
+    parts.extend(command.get_args().map(|arg| arg.to_string_lossy().into_owned()));
+    parts
+        .into_iter()
+        .map(|part| {
+            if part.contains(' ') {
+                format!("\"{part}\"")
+            } else {
+                part
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 impl IExplorerCommand_Impl for CommandNode_Impl {
@@ -327,16 +430,38 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
             Kind::Root { .. } => return Ok(()),
         };
         let quality = "closest";
-        let array = psiitemarray.ok()?;
+        let binding = psiitemarray.as_ref();
+        let Some(array) = binding.as_ref() else {
+            log_line("IExplorerCommand::Invoke", "null IShellItemArray");
+            return Err(windows::core::Error::from(HRESULT(0x80004003u32 as i32)));
+        };
         let count = unsafe { array.GetCount()? };
         let exe = exe_path();
+        log_line(
+            "IExplorerCommand::Invoke",
+            &format!("item_count={count} exe={} exe_exists={}", exe.display(), exe.is_file()),
+        );
         for index in 0..count {
-            let item = unsafe { array.GetItemAt(index)? };
-            let path = unsafe {
-                let display = item.GetDisplayName(windows::Win32::UI::Shell::SIGDN_FILESYSPATH)?;
-                let text = display.to_string().unwrap_or_default();
-                PathBuf::from(text)
+            let item = match unsafe { array.GetItemAt(index) } {
+                Ok(item) => item,
+                Err(error) => {
+                    log_line("IExplorerCommand::Invoke", &format!("GetItemAt({index}) failed: {error:?}"));
+                    return Err(error);
+                }
             };
+            let path = unsafe {
+                match item.GetDisplayName(SIGDN_FILESYSPATH) {
+                    Ok(display) => PathBuf::from(display.to_string().unwrap_or_default()),
+                    Err(error) => {
+                        log_line("IExplorerCommand::Invoke", &format!("GetDisplayName({index}) failed: {error:?}"));
+                        return Err(error);
+                    }
+                }
+            };
+            log_line(
+                "IExplorerCommand::Invoke",
+                &format!("source[{index}]={} exists={}", path.display(), path.is_file()),
+            );
             let mut command = std::process::Command::new(&exe);
             command
                 .arg("convert")
@@ -344,7 +469,24 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
                 .arg(&path)
                 .arg(format)
                 .arg(quality);
-            let _ = command.spawn();
+            log_line(
+                "IExplorerCommand::Invoke",
+                &format!("spawning[{index}]={}", command_display(&command)),
+            );
+            match command.spawn() {
+                Ok(child) => log_line(
+                    "IExplorerCommand::Invoke",
+                    &format!("spawn[{index}] succeeded pid={}", child.id()),
+                ),
+                Err(error) => {
+                    let code = error.raw_os_error().unwrap_or(0);
+                    log_line(
+                        "IExplorerCommand::Invoke",
+                        &format!("spawn[{index}] FAILED error={error} os_error={code}"),
+                    );
+                    return Err(error.into());
+                }
+            }
         }
         Ok(())
     }
@@ -476,12 +618,14 @@ impl IEnumExplorerCommand_Impl for CommandEnum_Impl {
 
 #[no_mangle]
 pub extern "system" fn DllMain(
-    _hinst: windows::Win32::Foundation::HINSTANCE,
+    hinst: windows::Win32::Foundation::HINSTANCE,
     reason: u32,
     _reserved: *mut c_void,
 ) -> BOOL {
     // DLL_PROCESS_ATTACH = 1, DETACH = 0
-    let _ = reason;
+    if reason == 1 {
+        DLL_HANDLE.store(hinst.0 as u32, Ordering::SeqCst);
+    }
     BOOL(1)
 }
 
