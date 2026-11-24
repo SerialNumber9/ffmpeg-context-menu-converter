@@ -1,23 +1,50 @@
 # ffmpeg-context-menu-converter
 
-Small Rust CLI (`ffctx`) for fast, quality-aware media conversion from a file context menu. Uses the system `ffmpeg`/`ffprobe` — nothing is embedded.
+`ffctx` — 一个调用系统 `ffmpeg` / `ffprobe` 的轻量命令行转换工具，附带 Windows 资源管理器右键菜单安装器。不内嵌 ffmpeg；CLI 核心只依赖标准库，菜单模块使用 `anyhow` 与 `winreg`。
 
-## CLI 用法
+## 快速开始
 
 ```sh
-# 检查环境
-ffctx self-test
-
-# 查看源文件信息（JSON）
-ffctx probe <file>
-
-# 转换（默认 closest 质量、GPU 自动）
+ffctx self-test [--verbose]              # 检查 ffmpeg / ffprobe / GPU 编码器
+ffctx probe <file> [--verbose]           # 查看源文件信息（JSON）
 ffctx convert <input> <format> [quality] [--output <path>] [--gpu <on|off|auto>] [--overwrite] [--verbose]
+ffctx help                               # 打印帮助
 ```
 
-支持视频 MP4/MKV/WebM/MOV/AVI、音频 MP3/AAC(M4A)/FLAC/WAV/OGG、图片 PNG/JPG/WEBP。质量档：`low` / `medium` / `high` / `closest`（默认，保留源分辨率/帧率并按源码率上取）。GPU 默认自动探测 NVENC → QSV → AMF，不可用时回退 CPU 并在 stderr 说明原因。成功时 stdout 只打印输出文件路径，便于右键菜单直接取用。
+支持格式：视频 MP4/MKV/WebM/MOV/AVI；音频 MP3/AAC(M4A)/FLAC/WAV/OGG；图片 PNG/JPG/WEBP。质量档 `low` / `medium` / `high` / `closest`（默认，尽量保留源质量）。GPU 默认自动探测 NVENC → QSV → AMF，失败时回退 CPU。转换成功时 stdout 只打印输出文件路径。
 
-完整说明见 [docs/CLI.md](docs/CLI.md)。
+完整 CLI 说明见 [docs/CLI.md](docs/CLI.md)。
+
+## Windows 右键菜单
+
+```powershell
+ffctx install-menu                         # 注册文件右键菜单（仅 HKCU，无需管理员）
+ffctx install-menu --exe C:\path\ffctx.exe  # 调试时覆盖 exe 路径
+ffctx install-menu --directory-background   # 额外注册文件夹空白处右键
+ffctx uninstall-menu                       # 移除本工具注册的菜单项（幂等）
+```
+
+菜单结构为「转换为 → 格式（MP4/MKV/WebM/MP3/M4A/FLAC/WAV/OGG）→ 质量（最接近原始质量/低/中/高）」；直接点击格式项使用 `closest`。安装器只写当前用户的注册表，卸载只删除带本工具标记的键。完整说明见 [docs/MENU.md](docs/MENU.md)。
+
+## 文档索引
+
+- [CLI 用法](docs/CLI.md)
+- [Windows 右键菜单安装器](docs/MENU.md)
+- [发布构建指南](docs/BUILD.md)
+- [第一版验收清单](docs/ACCEPTANCE.md)
+- [故障排查](docs/TROUBLESHOOT.md)
+- [v1 架构设计](docs/ARCHITECTURE.md)
+
+## 架构摘要
+
+- `cli`：手写解析器，管理子命令、选项与退出码；接受 Windows 注册表中的 `--%` 停止解析标记。
+- `probe` + `json`：调用 `ffprobe` 读取流信息，内置极简 JSON 解析。
+- `formats` / `quality`：目标格式表与质量策略（码率、分辨率、编码器预设）。
+- `engine` / `tools` / `paths`：构造参数数组调用 `ffmpeg`，GPU 探测与 CPU 回退，临时输出与原子改名，输出路径解析。
+- `menu`：`install-menu` / `uninstall-menu`；HKCU 静态级联注册表（`ExtendedSubCommandsKey`），带所有权标记，卸载幂等。非 Windows 平台返回错误。
+- 入口以 `OsString` 接收参数：菜单命令拿到原始路径，核心 CLI 命令仅在解析边界做无损降级（lossy）转换，不会破坏含空格或 `%1` 的 Windows 路径。
+
+架构设计背景见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)；文档顶部注明了设计与实际 v1 接口的差异。
 
 ## 开发
 

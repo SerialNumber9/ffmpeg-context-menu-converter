@@ -8,6 +8,12 @@ description = "Small CLI for fast, quality-aware ffmpeg conversions from a file 
 name = "ffctx"
 path = "src/main.rs"
 
+[dependencies]
+anyhow = "1"
+
+[target.'cfg(windows)'.dependencies]
+winreg = "0.56"
+
 [profile.release]
 opt-level = 3
 lto = true

@@ -123,6 +123,11 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
                     return Ok(());
                 }
                 match flag {
+                    // Windows Registry verb command lines may contain the
+                    // stop-parsing token. The OS removes it before exec, but
+                    // accepting it here also makes those command lines valid
+                    // when passed directly to ffctx (and in tests).
+                    "--%" => {}
                     "--" => options_done = true,
                     "--output" | "--gpu" => {
                         let value = match attached {
@@ -300,5 +305,89 @@ mod tests {
                 verbose: false,
             }
         );
+    }
+
+    #[test]
+    fn ignores_windows_stop_parsing_marker() {
+        let cmd = parse(&argv(&[
+            "convert",
+            "--%",
+            r"C:\Videos\my movie.mkv",
+            "mp4",
+            "high",
+        ]))
+        .unwrap();
+        match cmd {
+            Command::Convert {
+                input,
+                output_format,
+                quality,
+                ..
+            } => {
+                assert_eq!(input, r"C:\Videos\my movie.mkv");
+                assert_eq!(output_format, "mp4");
+                assert_eq!(quality, Quality::High);
+            }
+            _ => panic!("expected convert command"),
+        }
+    }
+
+    #[test]
+    fn registered_menu_command_line_parses() {
+        // Mirrors menu::command_line and its unit test. Split the registry
+        // command line with basic Windows-style quoting rules: the first
+        // token is the executable; the rest are passed to the CLI parser.
+        let line = r#""C:\Program Files\ffctx\ffctx.exe" convert --% "%1" mkv low"#;
+        let tokens = split_command_line(line);
+        assert_eq!(tokens[0], r"C:\Program Files\ffctx\ffctx.exe");
+        let args: Vec<String> = tokens[1..].to_vec();
+        assert_eq!(
+            args,
+            vec!["convert", "--%", "%1", "mkv", "low"]
+        );
+        let cmd = parse(&args).unwrap();
+        match cmd {
+            Command::Convert {
+                input,
+                output_format,
+                quality,
+                ..
+            } => {
+                assert_eq!(input, "%1");
+                assert_eq!(output_format, "mkv");
+                assert_eq!(quality, Quality::Low);
+            }
+            _ => panic!("expected convert command"),
+        }
+    }
+
+    /// Minimal CommandLineToArgvW-like tokenizer for quoted arguments.
+    fn split_command_line(line: &str) -> Vec<String> {
+        let mut tokens = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut active = false;
+        for ch in line.chars() {
+            match ch {
+                '"' => {
+                    in_quotes = !in_quotes;
+                    active = true;
+                }
+                c if c.is_whitespace() && !in_quotes => {
+                    if active {
+                        tokens.push(std::mem::take(&mut current));
+                        active = false;
+                    }
+                }
+                c => {
+                    current.push(c);
+                    active = true;
+                }
+            }
+        }
+        if active {
+            tokens.push(current);
+        }
+        tokens
     }
 }
