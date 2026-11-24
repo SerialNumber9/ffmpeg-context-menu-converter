@@ -14,26 +14,22 @@ ffctx uninstall-menu                     # 删除所有本工具注册的键
 
 v1 只支持 `--scope user`（默认值）；传入其它 scope 会报错。
 
-## 菜单层级（v1.1 可靠布局）
+## 菜单层级（v1.2 单级级联布局）
 
-Windows 11 的资源管理器对静态嵌套 `ExtendedSubCommandsKey` 支持不稳定。
-为保证菜单真正可用，v1.1 改为：
+Windows 11 的资源管理器不会渲染之前尝试的两级嵌套级联或 `SubCommands`
+子菜单。v1.2 改用微软文档推荐的**单层** `ExtendedSubCommandsKey`：
+顶层 `转换为` 没有默认命令，因此会显示箭头并展开子菜单；所有格式与质量
+组合扁平化为子菜单的一级条目。
 
 ```text
-文件 --右键--> 转换为(&C)        ← 直接点击：MP4 / closest
-                 └─ 选择格式与质量
-                      ├─ MP4 · 最接近原始质量
-                      ├─ MP4 · 低质量
-                      ├─ MP4 · 中等质量
-                      ├─ MP4 · 高质量
-                      ├─ MKV · ...
-                      └─ ...（共 8 种格式 × 4 种质量 = 32 项）
+文件 --右键--> 转换为(C) ▸
+                 ├─ MP4 · 最接近原始质量
+                 ├─ MP4 · 低质量
+                 ├─ MP4 · 中等质量
+                 ├─ MP4 · 高质量
+                 ├─ MKV · ...
+                 └─ ...（共 8 种格式 × 4 种质量 = 32 项）
 ```
-
-顶层 `转换为` 自身就是一个普通静态动词（有默认值和 `command`），因此即使
-子菜单完全不显示，点击它也能完成默认转换。子菜单使用 `SubCommands`
-加 HKCU `CommandStore` 注册，所有质量选项扁平化为一级条目，避免不可靠的
-三级级联。
 
 ## 注册表布局
 
@@ -41,19 +37,15 @@ Windows 11 的资源管理器对静态嵌套 `ExtendedSubCommandsKey` 支持不�
 
 ```text
 Software\Classes\*\shell\{VERB}
-    (Default) = 转换为(&C)
+    (Default) = (未设置)
+    MUIVerb = 转换为(&C)
     FFContextConverter = ffctx-menu-v1
     MultiSelectModel = Single
-    command\(Default) = "<exe>" convert --% "%1" mp4 closest
-    formats
-        MUIVerb = 选择格式与质量(&F)
-        SubCommands = FFContextConverter.mp4.closest;FFContextConverter.mp4.low;...
-        (Default) = (未设置)
-
-Software\Classes\FFContextConverter.mp4.high\shell\FFContextConverter.mp4.high
-    MUIVerb = MP4 · 高质量
-    FFContextConverter = ffctx-menu-v1
-    command\(Default) = "<exe>" convert --% "%1" mp4 high
+    ExtendedSubCommandsKey\shell
+        FFContextConverter.mp4.closest
+            MUIVerb = MP4 · 最接近原始质量
+            command\(Default) = "<exe>" convert --% "%1" mp4 closest
+        ...（32 个扁平条目）
 ```
 
 `--directory-background` 时使用相同布局，路径改为
@@ -68,7 +60,7 @@ Software\Classes\FFContextConverter.mp4.high\shell\FFContextConverter.mp4.high
 ## 已知限制
 
 - 只注册 HKCU，当前用户之外的账户看不到菜单。
-- 子菜单依赖 `SubCommands`；若系统未展开子菜单，点击顶层 `转换为` 仍会以 MP4 / closest 转换。
+- 若系统完全不显示静态级联子菜单，则此版本没有可用的转换入口；这是 Windows 11 对静态注册表菜单的限制。
 - 多选文件时 Windows 不会同时传入多个路径；`MultiSelectModel = Single` 明确
   禁用多选。
 - 安装/卸载后资源管理器可能需要刷新（重新打开窗口或注销登录）才显示新菜单。
