@@ -31,6 +31,37 @@ pub const CLSID_FFCTX_COMMAND: GUID = GUID::from_values(
 
 static LOCKS: AtomicU32 = AtomicU32::new(0);
 
+/// Append a diagnostic line to D:\ffmpeg-context-menu-converter\ffctx_shell.log.
+/// Every COM entry point logs so we can see exactly what Explorer calls.
+fn log_line(method: &str, detail: &str) {
+    use std::io::Write;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    let ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let line = format!(
+        "[{}] pid={} tid={:?} {} {}\n",
+        ts,
+        std::process::id(),
+        std::thread::current().id(),
+        method,
+        detail
+    );
+    if let Ok(mut file) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(r"D:\ffmpeg-context-menu-converter\ffctx_shell.log")
+    {
+        let _ = file.write_all(line.as_bytes());
+        let _ = file.flush();
+    }
+}
+
+fn log_hr(method: &str, detail: &str, hr: HRESULT) {
+    log_line(method, &format!("{detail} -> hr=0x{:08X}", hr.0 as u32));
+}
+
 fn alloc_wide(text: &str) -> WinResult<PWSTR> {
     let mut wide: Vec<u16> = text.encode_utf16().chain(std::iter::once(0)).collect();
     let ptr = wide.as_mut_ptr();
@@ -48,23 +79,28 @@ impl IClassFactory_Impl for Factory_Impl {
         riid: *const GUID,
         ppvobject: *mut *mut c_void,
     ) -> WinResult<()> {
+        log_line("IClassFactory::CreateInstance", &format!("riid={:?}", unsafe { *(riid as *const GUID) }));
         unsafe {
             if riid.is_null() || ppvobject.is_null() {
+                log_hr("IClassFactory::CreateInstance", "null args", HRESULT(0x80004003u32 as i32));
                 return Err(windows::core::Error::from(HRESULT(0x80004003u32 as i32))); // E_POINTER
             }
             let cmd: IExplorerCommand = CommandNode::new(Kind::Root).into();
             let ptr = cmd.into_raw();
             if *(riid as *const GUID) == IExplorerCommand::IID {
                 *ppvobject = ptr as *mut c_void;
+                log_hr("IClassFactory::CreateInstance", "created IExplorerCommand", S_OK);
                 Ok(())
             } else {
                 let _ = IExplorerCommand::from_raw(ptr);
+                log_hr("IClassFactory::CreateInstance", "unsupported riid", E_NOINTERFACE);
                 Err(E_NOINTERFACE.into())
             }
         }
     }
 
     fn LockServer(&self, flock: BOOL) -> WinResult<()> {
+        log_line("IClassFactory::LockServer", &format!("lock={}", flock.as_bool()));
         if flock.as_bool() {
             LOCKS.fetch_add(1, Ordering::SeqCst);
         } else {
@@ -76,7 +112,7 @@ impl IClassFactory_Impl for Factory_Impl {
 
 /// One node in the command tree.  Leaf nodes carry format/quality and are
 /// invoked directly; parent nodes return child enumerators.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum Kind {
     Root,
     Format(&'static str, &'static str),
@@ -92,13 +128,6 @@ const FORMATS: &[(&str, &str)] = &[
     ("flac", "FLAC"),
     ("wav", "WAV"),
     ("ogg", "OGG"),
-];
-
-const QUALITIES: &[(&str, &str)] = &[
-    ("closest", "最接近原始质量"),
-    ("low", "低质量"),
-    ("medium", "中等质量"),
-    ("high", "高质量"),
 ];
 
 #[implement(IExplorerCommand)]
@@ -121,7 +150,8 @@ fn exe_path() -> PathBuf {
 }
 
 impl IExplorerCommand_Impl for CommandNode_Impl {
-    fn GetTitle(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> WinResult<PWSTR> {
+    fn GetTitle(&self, psiitemarray: Ref<'_, IShellItemArray>) -> WinResult<PWSTR> {
+        log_line("IExplorerCommand::GetTitle", &format!("kind={:?} has_array={}", self.kind, psiitemarray.is_some()));
         let title = match &self.kind {
             Kind::Root => "转换为",
             Kind::Format(_, label) => label,
@@ -131,15 +161,18 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
     }
 
     fn GetIcon(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> WinResult<PWSTR> {
+        log_line("IExplorerCommand::GetIcon", &format!("kind={:?}", self.kind));
         // Returning an empty string lets Explorer choose no icon.
         alloc_wide("")
     }
 
     fn GetToolTip(&self, _psiitemarray: Ref<'_, IShellItemArray>) -> WinResult<PWSTR> {
+        log_line("IExplorerCommand::GetToolTip", &format!("kind={:?}", self.kind));
         alloc_wide("使用 ffctx 转换音视频格式")
     }
 
     fn GetCanonicalName(&self) -> WinResult<GUID> {
+        log_line("IExplorerCommand::GetCanonicalName", &format!("kind={:?}", self.kind));
         Ok(match &self.kind {
             Kind::Root => GUID::from_values(
                 0x7d4e8a31, 0x9c62, 0x4f1b, [0xa3, 0xd8, 0x52, 0x6e, 0x1a, 0x9c, 0x3f, 0x08],
@@ -158,6 +191,7 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
         _psiitemarray: Ref<'_, IShellItemArray>,
         _foktobeslow: BOOL,
     ) -> WinResult<u32> {
+        log_line("IExplorerCommand::GetState", &format!("kind={:?} ok_to_be_slow={}", self.kind, _foktobeslow.as_bool()));
         // ECS_ENABLED = 0; available even with no selection for parents.
         Ok(0)
     }
@@ -167,6 +201,7 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
         psiitemarray: Ref<'_, IShellItemArray>,
         _pbc: Ref<'_, IBindCtx>,
     ) -> WinResult<()> {
+        log_line("IExplorerCommand::Invoke", &format!("kind={:?} has_array={}", self.kind, psiitemarray.is_some()));
         let (format, quality) = match &self.kind {
             Kind::Quality(format, quality, _, _) => (*format, *quality),
             // A parent with no selection cannot convert; do nothing.
@@ -195,24 +230,32 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
     }
 
     fn GetFlags(&self) -> WinResult<u32> {
-        // ECF_SEPARATORBEFORE for the root command.
-        Ok(0)
+        // ECF_HASSUBCOMMANDS (0x1) is REQUIRED for Explorer to call
+        // EnumSubCommands.  Without it Explorer treats the command as a leaf
+        // and calls Invoke directly (confirmed by ffctx_shell.log).
+        let flags = match &self.kind {
+            Kind::Root => 0x1u32, // ECF_HASSUBCOMMANDS
+            Kind::Format(..) | Kind::Quality(..) => 0u32, // leaf
+        };
+        log_line("IExplorerCommand::GetFlags", &format!("kind={:?} -> 0x{flags:X}", self.kind));
+        Ok(flags)
     }
 
     fn EnumSubCommands(&self) -> WinResult<IEnumExplorerCommand> {
+        log_line("IExplorerCommand::EnumSubCommands", &format!("kind={:?}", self.kind));
         let commands: Vec<IExplorerCommand> = match &self.kind {
+            // Two-level menu: root enumerates format leaves.  Quality is
+            // fixed to "closest" (highest fidelity) for every format.
             Kind::Root => FORMATS
                 .iter()
-                .map(|(id, label)| CommandNode::new(Kind::Format(id, label)).into())
-                .collect(),
-            Kind::Format(format, _) => QUALITIES
-                .iter()
-                .map(|(id, label)| {
-                    CommandNode::new(Kind::Quality(format, id, label, label)).into()
+                .map(|(format, label)| {
+                    CommandNode::new(Kind::Quality(format, "closest", "closest", label)).into()
                 })
                 .collect(),
+            Kind::Format(..) => Vec::new(),
             Kind::Quality(..) => Vec::new(),
         };
+        log_line("IExplorerCommand::EnumSubCommands", &format!("returning {} children", commands.len()));
         Ok(CommandEnum::new(commands).into())
     }
 }
@@ -239,8 +282,10 @@ impl IEnumExplorerCommand_Impl for CommandEnum_Impl {
         puicommand: *mut Option<IExplorerCommand>,
         pceltfetched: *mut u32,
     ) -> HRESULT {
+        log_line("IEnumExplorerCommand::Next", &format!("celt={celt} out_null={}", puicommand.is_null()));
         unsafe {
             if puicommand.is_null() {
+                log_hr("IEnumExplorerCommand::Next", "null out", HRESULT(0x80004003u32 as i32));
                 return HRESULT(0x80004003u32 as i32);
             }
             let mut fetched = 0u32;
@@ -257,24 +302,28 @@ impl IEnumExplorerCommand_Impl for CommandEnum_Impl {
             if !pceltfetched.is_null() {
                 *pceltfetched = fetched;
             }
+            log_line("IEnumExplorerCommand::Next", &format!("fetched={fetched}"));
             let _ = self;
             S_OK
         }
     }
 
     fn Skip(&self, celt: u32) -> WinResult<()> {
+        log_line("IEnumExplorerCommand::Skip", &format!("celt={celt}"));
         let mut pos = self.position.lock().map_err(|_| windows::core::Error::from(HRESULT(0x80004005u32 as i32)))?;
         *pos = (*pos + celt as usize).min(self.commands.len());
         Ok(())
     }
 
     fn Reset(&self) -> WinResult<()> {
+        log_line("IEnumExplorerCommand::Reset", "reset");
         let mut pos = self.position.lock().map_err(|_| windows::core::Error::from(HRESULT(0x80004005u32 as i32)))?;
         *pos = 0;
         Ok(())
     }
 
     fn Clone(&self) -> WinResult<IEnumExplorerCommand> {
+        log_line("IEnumExplorerCommand::Clone", &format!("commands={}", self.commands.len()));
         Ok(CommandEnum::new(self.commands.clone()).into())
     }
 }
@@ -297,7 +346,9 @@ pub extern "system" fn DllGetClassObject(
     ppv: *mut *mut c_void,
 ) -> HRESULT {
     unsafe {
+        log_line("DllGetClassObject", &format!("rclsid={:?} riid={:?}", *(rclsid as *const GUID), *(riid as *const GUID)));
         if rclsid.is_null() || riid.is_null() || ppv.is_null() {
+            log_hr("DllGetClassObject", "null args", HRESULT(0x80004003u32 as i32));
             return HRESULT(0x80004003u32 as i32);
         }
         if *rclsid != CLSID_FFCTX_COMMAND {
@@ -307,9 +358,11 @@ pub extern "system" fn DllGetClassObject(
         let ptr = factory.into_raw();
         if *(riid as *const GUID) == IClassFactory::IID || *(riid as *const GUID) == GUID::zeroed() {
             *ppv = ptr as *mut c_void;
+            log_hr("DllGetClassObject", "returned IClassFactory", S_OK);
             S_OK
         } else {
             let _ = IClassFactory::from_raw(ptr);
+            log_hr("DllGetClassObject", "unsupported riid", E_NOINTERFACE);
             E_NOINTERFACE
         }
     }
@@ -317,7 +370,9 @@ pub extern "system" fn DllGetClassObject(
 
 #[no_mangle]
 pub extern "system" fn DllCanUnloadNow() -> HRESULT {
-    if LOCKS.load(Ordering::SeqCst) == 0 {
+    let locks = LOCKS.load(Ordering::SeqCst);
+    log_line("DllCanUnloadNow", &format!("locks={locks}"));
+    if locks == 0 {
         S_OK
     } else {
         S_FALSE

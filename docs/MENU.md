@@ -14,18 +14,19 @@ ffctx uninstall-menu                     # 删除所有本工具注册的键
 
 v1 只支持 `--scope user`（默认值）；传入其它 scope 会报错。
 
-## 菜单层级（v2 IExplorerCommand 原生三级菜单）
+## 菜单层级（v2.1 两级 IExplorerCommand 菜单）
 
-Windows 11 此版本不渲染任何静态注册表级联（`ExtendedSubCommandsKey` /
-`SubCommands`），因此 v2 改用原生 COM 扩展 `ffctx_shell.dll`，实现
-`IExplorerCommand::EnumSubCommands`，由 Explorer 直接枚举出真正的三级菜单：
+日志证实 Windows 11 的 Explorer 在 `GetFlags()` 未返回 `ECF_HASSUBCOMMANDS`
+时把命令当作叶子并直接 `Invoke`。现在根命令返回 `ECF_HASSUBCOMMANDS`，
+Explorer 会枚举子菜单。微软文档明确说明 Explorer **不支持子菜单的子菜单**，
+因此最终采用两级结构（Owner 已确认）：
 
 ```text
-文件 --右键--> 转换为 ▸ 格式 ▸ 质量
-                 ├─ MP4  ▸ 最接近原始质量 / 低质量 / 中等质量 / 高质量
-                 ├─ MKV  ▸ ...
-                 └─ ...（8 种格式 × 4 种质量）
+文件 --右键--> 转换为 ▸ MP4 / MKV / WebM / MP3 / M4A / FLAC / WAV / OGG
 ```
+
+每个格式固定使用 `closest`（最接近原始质量）：视频采用源码率且不低于
+CRF-18 等效码率，音频码率向上取整到 192/256/320k，不额外降质。
 
 ## 注册表布局
 
@@ -33,7 +34,7 @@ Windows 11 此版本不渲染任何静态注册表级联（`ExtendedSubCommandsK
 
 ```text
 Software\Classes\*\shell\FFContextConverter.ConvertTo
-    MUIVerb = 转换为(&C)
+    MUIVerb = 转换为
     ExplorerCommandHandler = {7D4E8A31-9C62-4F1B-A3D8-526E1A9C3F07}
     FFContextConverter = ffctx-menu-v1
 
@@ -47,8 +48,8 @@ Software\Classes\CLSID\{7D4E8A31-9C62-4F1B-A3D8-526E1A9C3F07}
 `Software\Classes\Directory\Background\shell\FFContextConverter.ConvertTo`
 注册同一个 COM handler。
 
-安装时自动清理旧版静态键、探测键、CommandStore 键和错误双重路径键。
-命令通过 `ffctx convert --% "%1" <format> <quality>` 执行，输出写在输入文件同目录。
+DLL 会向 `D:fmpeg-context-menu-converterfctx_shell.log` 追加带时间戳、
+PID/线程 ID 的 COM 方法日志，便于诊断。
 
 ## 已知限制
 
