@@ -114,9 +114,10 @@ impl IClassFactory_Impl for Factory_Impl {
 /// invoked directly; parent nodes return child enumerators.
 #[derive(Clone, Debug)]
 enum Kind {
+    /// Flyout parent: "转换为".  Has subcommands and is not invocable.
     Root,
-    Format(&'static str, &'static str),
-    Quality(&'static str, &'static str, &'static str, &'static str),
+    /// A format leaf.  Quality is fixed to "closest".
+    Leaf { format: &'static str, label: &'static str },
 }
 
 const FORMATS: &[(&str, &str)] = &[
@@ -154,8 +155,7 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
         log_line("IExplorerCommand::GetTitle", &format!("kind={:?} has_array={}", self.kind, psiitemarray.is_some()));
         let title = match &self.kind {
             Kind::Root => "转换为",
-            Kind::Format(_, label) => label,
-            Kind::Quality(_, _, _, label) => label,
+            Kind::Leaf { label, .. } => *label,
         };
         alloc_wide(title)
     }
@@ -177,11 +177,8 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
             Kind::Root => GUID::from_values(
                 0x7d4e8a31, 0x9c62, 0x4f1b, [0xa3, 0xd8, 0x52, 0x6e, 0x1a, 0x9c, 0x3f, 0x08],
             ),
-            Kind::Format(format, _) => GUID::from_values(
-                format.len() as u32, 0x9c62, 0x4f1b, [0xa3, 0xd8, 0x52, 0x6e, 0x1a, 0x9c, 0x3f, 0x10],
-            ),
-            Kind::Quality(format, quality, _, _) => GUID::from_values(
-                quality.len() as u32, 0x9c62, 0x4f1b, [0xa3, 0xd8, 0x52, 0x6e, 0x1a, 0x9c, 0x3f, 0x20],
+            Kind::Leaf { .. } => GUID::from_values(
+                0x7d4e8a31, 0x9c62, 0x4f1b, [0xa3, 0xd8, 0x52, 0x6e, 0x1a, 0x9c, 0x3f, 0x10],
             ),
         })
     }
@@ -202,11 +199,12 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
         _pbc: Ref<'_, IBindCtx>,
     ) -> WinResult<()> {
         log_line("IExplorerCommand::Invoke", &format!("kind={:?} has_array={}", self.kind, psiitemarray.is_some()));
-        let (format, quality) = match &self.kind {
-            Kind::Quality(format, quality, _, _) => (*format, *quality),
-            // A parent with no selection cannot convert; do nothing.
-            _ => return Ok(()),
+        let format = match &self.kind {
+            Kind::Leaf { format, .. } => *format,
+            // Parent flyout is not invocable.
+            Kind::Root => return Ok(()),
         };
+        let quality = "closest";
         let array = psiitemarray.ok()?;
         let count = unsafe { array.GetCount()? };
         let exe = exe_path();
@@ -235,7 +233,7 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
         // and calls Invoke directly (confirmed by ffctx_shell.log).
         let flags = match &self.kind {
             Kind::Root => 0x1u32, // ECF_HASSUBCOMMANDS
-            Kind::Format(..) | Kind::Quality(..) => 0u32, // leaf
+            Kind::Leaf { .. } => 0u32,
         };
         log_line("IExplorerCommand::GetFlags", &format!("kind={:?} -> 0x{flags:X}", self.kind));
         Ok(flags)
@@ -249,11 +247,10 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
             Kind::Root => FORMATS
                 .iter()
                 .map(|(format, label)| {
-                    CommandNode::new(Kind::Quality(format, "closest", "closest", label)).into()
+                    CommandNode::new(Kind::Leaf { format, label }).into()
                 })
                 .collect(),
-            Kind::Format(..) => Vec::new(),
-            Kind::Quality(..) => Vec::new(),
+            Kind::Leaf { .. } => Vec::new(),
         };
         log_line("IExplorerCommand::EnumSubCommands", &format!("returning {} children", commands.len()));
         Ok(CommandEnum::new(commands).into())
@@ -289,6 +286,10 @@ impl IEnumExplorerCommand_Impl for CommandEnum_Impl {
                 return HRESULT(0x80004003u32 as i32);
             }
             let mut fetched = 0u32;
+            // Always clear the caller's out slot first.  Explorer reuses the
+            // same slot across Next(celt=1) calls; leaving a stale pointer in
+            // it makes the last object appear over and over.
+            *puicommand = None;
             let mut pos = match self.position.lock() {
                 Ok(guard) => guard,
                 Err(_) => return HRESULT(0x80004005u32 as i32),
@@ -302,9 +303,12 @@ impl IEnumExplorerCommand_Impl for CommandEnum_Impl {
             if !pceltfetched.is_null() {
                 *pceltfetched = fetched;
             }
-            log_line("IEnumExplorerCommand::Next", &format!("fetched={fetched}"));
-            let _ = self;
-            S_OK
+            let hr = if fetched < celt { S_FALSE } else { S_OK };
+            log_line(
+                "IEnumExplorerCommand::Next",
+                &format!("pos={} fetched={celt}->{} hr=0x{:08X}", *pos, fetched, hr.0 as u32),
+            );
+            hr
         }
     }
 
