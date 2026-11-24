@@ -7,6 +7,23 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// Create a child process command that never shows a console window.
+///
+/// On Windows the shell menu launches ffctx from Explorer; ffmpeg/ffprobe
+/// spawned with default flags can still flash a console window.  The flag is
+/// harmless for interactive use because it does not detach stdio: manual
+/// command-line output still works normally.
+pub fn command_no_window(program: impl AsRef<OsStr>) -> Command {
+    let mut command = Command::new(program);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        command.creation_flags(CREATE_NO_WINDOW);
+    }
+    command
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Encoder {
     Nvenc,
@@ -87,7 +104,7 @@ fn is_executable(path: &Path) -> bool {
 /// Queries `ffmpeg -encoders` once and picks the first available GPU encoder
 /// in priority order. Any failure is reported as "unavailable", never fatal.
 pub fn detect_gpu_encoder(ffmpeg: &Path, verbose: bool) -> Option<Encoder> {
-    let output = Command::new(ffmpeg).arg("-hide_banner").arg("-encoders").output();
+    let output = command_no_window(ffmpeg).arg("-hide_banner").arg("-encoders").output();
     let output = match output {
         Ok(output) if output.status.success() => output,
         Ok(output) => {

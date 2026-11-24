@@ -150,7 +150,7 @@ fn build_command(
     encoder: Option<Encoder>,
     overwrite: bool,
 ) -> Command {
-    let mut command = Command::new(ffmpeg);
+    let mut command = tools::command_no_window(ffmpeg);
     command.arg("-hide_banner").arg("-loglevel").arg("error").arg("-nostdin");
     if overwrite {
         command.arg("-y");

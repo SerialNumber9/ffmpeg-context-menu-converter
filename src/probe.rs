@@ -113,7 +113,7 @@ fn fps(value: Option<&Json>) -> Option<f64> {
 pub fn probe(path: &Path, verbose: bool) -> Result<SourceInfo, String> {
     let ffprobe = tools::find_tool("ffprobe")
         .ok_or_else(|| "ffprobe not found; install ffmpeg or add it to PATH".to_string())?;
-    let mut command = Command::new(ffprobe);
+    let mut command = tools::command_no_window(ffprobe);
     command
         .arg("-v")
         .arg("error")

@@ -13,6 +13,7 @@
 //! where static registry cascades do not render.
 
 use std::ffi::{c_void, OsString};
+use std::os::windows::process::CommandExt;
 use std::os::windows::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -25,6 +26,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::System::LibraryLoader::{
     GetModuleFileNameW,
 };
+use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 use windows::Win32::UI::Shell::{
     IEnumExplorerCommand, IEnumExplorerCommand_Impl,
     IExplorerCommand, IExplorerCommand_Impl, IShellItem, IShellItemArray,
@@ -463,7 +465,11 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
                 &format!("source[{index}]={} exists={}", path.display(), path.is_file()),
             );
             let mut command = std::process::Command::new(&exe);
-            command
+            // Explorer is a GUI process; suppress any console inherited by
+            // the CLI so no black window flashes on the context-menu click.
+            // CREATE_NO_WINDOW still lets the child inherit stdio handles and
+            // console environment, so paths and output handling are unchanged.
+            command.creation_flags(CREATE_NO_WINDOW.0);            command
                 .arg("convert")
                 .arg("--%")
                 .arg(&path)
