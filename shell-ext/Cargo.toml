@@ -2,7 +2,7 @@
 name = "ffctx-shell"
 version = "1.0.0"
 edition = "2021"
-description = "IExplorerCommand shell extension for ffctx three-level context menu"
+description = "IExplorerCommand shell extension for ffctx two-level context menu"
 
 [lib]
 crate-type = ["cdylib"]
@@ -12,6 +12,7 @@ windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
     "Win32_Foundation",
     "Win32_System_SystemServices",

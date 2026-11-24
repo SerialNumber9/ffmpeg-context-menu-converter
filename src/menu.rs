@@ -366,7 +366,7 @@ pub fn cleanup_legacy_double_path() -> Result<()> {
     ///
     /// Windows 11's classic menu ignores static registry cascades on this
     /// build, so we use a native COM object whose `EnumSubCommands` builds
-    /// the real three-level menu (转换为 -> format -> quality).
+    /// the two-level menu (转换为 -> suitable formats).
     fn install_at(root: &RegKey, shell_path: &str, exe: &Path) -> Result<()> {
         // Remove any previous static layout under our verb key.
         let _ = remove_owned_key(root, shell_path);

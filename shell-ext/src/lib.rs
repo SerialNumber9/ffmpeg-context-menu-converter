@@ -1,7 +1,12 @@
 //! IExplorerCommand shell extension for ffctx.
 //!
-//! Provides a true three-level context menu:
-//!   转换为 -> format -> quality
+//! Provides a two-level, file-type-aware context menu:
+//!   转换为 -> suitable output formats
+//!
+//! Quality is fixed to `closest`.  The root command records the selected
+//! item's extension in `GetTitle` (Explorer passes `IShellItemArray` there
+//! on the same COM instance that later receives `EnumSubCommands`) and
+//! enumerates only targets that make sense for that media kind.
 //!
 //! Registered under HKCU\Software\Classes\CLSID\{...} and exposed on
 //! `*\shell` via `ExplorerCommandHandler`.  This works on the Windows build
@@ -10,7 +15,7 @@
 use std::ffi::c_void;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU32, Ordering};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 use windows::core::{implement, BOOL, GUID, HRESULT, Interface, PWSTR, Ref, Result as WinResult};
 use windows::Win32::Foundation::{E_NOINTERFACE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
@@ -18,7 +23,8 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Shell::{
     IEnumExplorerCommand, IEnumExplorerCommand_Impl,
-    IExplorerCommand, IExplorerCommand_Impl, IShellItemArray,
+    IExplorerCommand, IExplorerCommand_Impl, IShellItem, IShellItemArray,
+    SIGDN_FILESYSPATH,
 };
 
 /// CLSID of our command handler.  Keep in sync with menu.rs and installer.
@@ -85,7 +91,7 @@ impl IClassFactory_Impl for Factory_Impl {
                 log_hr("IClassFactory::CreateInstance", "null args", HRESULT(0x80004003u32 as i32));
                 return Err(windows::core::Error::from(HRESULT(0x80004003u32 as i32))); // E_POINTER
             }
-            let cmd: IExplorerCommand = CommandNode::new(Kind::Root).into();
+            let cmd: IExplorerCommand = CommandNode::root().into();
             let ptr = cmd.into_raw();
             if *(riid as *const GUID) == IExplorerCommand::IID {
                 *ppvobject = ptr as *mut c_void;
@@ -110,20 +116,32 @@ impl IClassFactory_Impl for Factory_Impl {
     }
 }
 
-/// One node in the command tree.  Leaf nodes carry format/quality and are
-/// invoked directly; parent nodes return child enumerators.
+/// One node in the command tree.  Leaf nodes invoke a conversion; parent
+/// nodes return a flyout of suitable output formats.
 #[derive(Clone, Debug)]
 enum Kind {
     /// Flyout parent: "转换为".  Has subcommands and is not invocable.
-    Root,
+    Root {
+        selected_extension: Arc<Mutex<Option<String>>>,
+    },
     /// A format leaf.  Quality is fixed to "closest".
     Leaf { format: &'static str, label: &'static str },
 }
 
-const FORMATS: &[(&str, &str)] = &[
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum MediaKind {
+    Video,
+    Audio,
+    Image,
+}
+
+const VIDEO_FORMATS: &[(&str, &str)] = &[
     ("mp4", "MP4"),
     ("mkv", "MKV"),
     ("webm", "WebM"),
+];
+
+const AUDIO_FORMATS: &[(&str, &str)] = &[
     ("mp3", "MP3"),
     ("m4a", "M4A"),
     ("flac", "FLAC"),
@@ -131,14 +149,89 @@ const FORMATS: &[(&str, &str)] = &[
     ("ogg", "OGG"),
 ];
 
+const IMAGE_FORMATS: &[(&str, &str)] = &[
+    ("jpg", "JPG"),
+    ("jpeg", "JPEG"),
+    ("png", "PNG"),
+    ("webp", "WEBP"),
+];
+
+const VIDEO_EXTENSIONS: &[&str] = &[
+    "mp4", "mkv", "webm", "mov", "avi", "m4v", "wmv", "flv", "mpg", "mpeg",
+    "ts", "mts", "m2ts", "3gp", "ogv",
+];
+
+const AUDIO_EXTENSIONS: &[&str] = &[
+    "mp3", "m4a", "aac", "flac", "wav", "ogg", "oga", "opus", "wma", "aiff",
+    "aif", "alac", "ape", "mid", "midi",
+];
+
+const IMAGE_EXTENSIONS: &[&str] = &[
+    "jpg", "jpeg", "png", "webp", "bmp", "gif", "tif", "tiff", "ico", "heic",
+    "heif", "avif", "svg", "raw", "cr2", "nef",
+];
+
+fn media_kind(extension: &str) -> Option<MediaKind> {
+    let extension = extension.trim_start_matches('.').to_ascii_lowercase();
+    if VIDEO_EXTENSIONS.contains(&extension.as_str()) {
+        Some(MediaKind::Video)
+    } else if AUDIO_EXTENSIONS.contains(&extension.as_str()) {
+        Some(MediaKind::Audio)
+    } else if IMAGE_EXTENSIONS.contains(&extension.as_str()) {
+        Some(MediaKind::Image)
+    } else {
+        None
+    }
+}
+
+fn formats_for(kind: MediaKind) -> &'static [(&'static str, &'static str)] {
+    match kind {
+        MediaKind::Video => VIDEO_FORMATS,
+        MediaKind::Audio => AUDIO_FORMATS,
+        MediaKind::Image => IMAGE_FORMATS,
+    }
+}
+
+fn first_selected_extension(array: &Ref<'_, IShellItemArray>) -> Option<String> {
+    let binding = array.as_ref();
+    let array = binding.as_ref()?;
+    let count = unsafe { array.GetCount().ok()? };
+    if count == 0 {
+        return None;
+    }
+    let item: IShellItem = unsafe { array.GetItemAt(0).ok()? };
+    let display = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH).ok()? };
+    let path = unsafe { display.to_string().unwrap_or_default() };
+    let extension = PathBuf::from(path)
+        .extension()
+        .and_then(|value| value.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    if extension.is_empty() {
+        None
+    } else {
+        Some(extension)
+    }
+}
+
 #[implement(IExplorerCommand)]
 struct CommandNode {
     kind: Kind,
 }
 
 impl CommandNode {
-    fn new(kind: Kind) -> Self {
-        Self { kind }
+    fn root() -> Self {
+        Self {
+            kind: Kind::Root {
+                selected_extension: Arc::new(Mutex::new(None)),
+            },
+        }
+    }
+
+    fn leaf(format: &'static str, label: &'static str) -> Self {
+        Self {
+            kind: Kind::Leaf { format, label },
+        }
     }
 
 }
@@ -152,9 +245,23 @@ fn exe_path() -> PathBuf {
 
 impl IExplorerCommand_Impl for CommandNode_Impl {
     fn GetTitle(&self, psiitemarray: Ref<'_, IShellItemArray>) -> WinResult<PWSTR> {
+        if let Kind::Root { selected_extension } = &self.kind {
+            // Explorer calls GetTitle on the same root instance that later
+            // receives EnumSubCommands, and this is the first method where
+            // it passes the selected IShellItemArray.
+            if let Some(extension) = first_selected_extension(&psiitemarray) {
+                log_line(
+                    "IExplorerCommand::GetTitle",
+                    &format!("cached selected extension={extension}"),
+                );
+                if let Ok(mut cache) = selected_extension.lock() {
+                    *cache = Some(extension);
+                }
+            }
+        }
         log_line("IExplorerCommand::GetTitle", &format!("kind={:?} has_array={}", self.kind, psiitemarray.is_some()));
         let title = match &self.kind {
-            Kind::Root => "转换为",
+            Kind::Root { .. } => "转换为",
             Kind::Leaf { label, .. } => *label,
         };
         alloc_wide(title)
@@ -174,7 +281,7 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
     fn GetCanonicalName(&self) -> WinResult<GUID> {
         log_line("IExplorerCommand::GetCanonicalName", &format!("kind={:?}", self.kind));
         Ok(match &self.kind {
-            Kind::Root => GUID::from_values(
+            Kind::Root { .. } => GUID::from_values(
                 0x7d4e8a31, 0x9c62, 0x4f1b, [0xa3, 0xd8, 0x52, 0x6e, 0x1a, 0x9c, 0x3f, 0x08],
             ),
             Kind::Leaf { .. } => GUID::from_values(
@@ -202,7 +309,7 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
         let format = match &self.kind {
             Kind::Leaf { format, .. } => *format,
             // Parent flyout is not invocable.
-            Kind::Root => return Ok(()),
+            Kind::Root { .. } => return Ok(()),
         };
         let quality = "closest";
         let array = psiitemarray.ok()?;
@@ -232,7 +339,7 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
         // EnumSubCommands.  Without it Explorer treats the command as a leaf
         // and calls Invoke directly (confirmed by ffctx_shell.log).
         let flags = match &self.kind {
-            Kind::Root => 0x1u32, // ECF_HASSUBCOMMANDS
+            Kind::Root { .. } => 0x1u32, // ECF_HASSUBCOMMANDS
             Kind::Leaf { .. } => 0u32,
         };
         log_line("IExplorerCommand::GetFlags", &format!("kind={:?} -> 0x{flags:X}", self.kind));
@@ -242,14 +349,34 @@ impl IExplorerCommand_Impl for CommandNode_Impl {
     fn EnumSubCommands(&self) -> WinResult<IEnumExplorerCommand> {
         log_line("IExplorerCommand::EnumSubCommands", &format!("kind={:?}", self.kind));
         let commands: Vec<IExplorerCommand> = match &self.kind {
-            // Two-level menu: root enumerates format leaves.  Quality is
-            // fixed to "closest" (highest fidelity) for every format.
-            Kind::Root => FORMATS
-                .iter()
-                .map(|(format, label)| {
-                    CommandNode::new(Kind::Leaf { format, label }).into()
-                })
-                .collect(),
+            // Two-level menu: root enumerates only format leaves suitable
+            // for the selected file type.  Quality is fixed to "closest".
+            Kind::Root { selected_extension } => {
+                let extension = selected_extension
+                    .lock()
+                    .ok()
+                    .and_then(|value| value.clone())
+                    .unwrap_or_default();
+                match media_kind(&extension) {
+                    Some(kind) => {
+                        log_line(
+                            "IExplorerCommand::EnumSubCommands",
+                            &format!("extension={extension:?} media_kind={kind:?}"),
+                        );
+                        formats_for(kind)
+                            .iter()
+                            .map(|(format, label)| CommandNode::leaf(format, label).into())
+                            .collect()
+                    }
+                    None => {
+                        log_line(
+                            "IExplorerCommand::EnumSubCommands",
+                            &format!("unsupported or unknown extension={extension:?}"),
+                        );
+                        Vec::new()
+                    }
+                }
+            }
             Kind::Leaf { .. } => Vec::new(),
         };
         log_line("IExplorerCommand::EnumSubCommands", &format!("returning {} children", commands.len()));

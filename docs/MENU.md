@@ -14,19 +14,22 @@ ffctx uninstall-menu                     # 删除所有本工具注册的键
 
 v1 只支持 `--scope user`（默认值）；传入其它 scope 会报错。
 
-## 菜单层级（v2.1 两级 IExplorerCommand 菜单）
+## 菜单层级（v2.2 两级 IExplorerCommand 菜单）
 
-日志证实 Windows 11 的 Explorer 在 `GetFlags()` 未返回 `ECF_HASSUBCOMMANDS`
-时把命令当作叶子并直接 `Invoke`。现在根命令返回 `ECF_HASSUBCOMMANDS`，
-Explorer 会枚举子菜单。微软文档明确说明 Explorer **不支持子菜单的子菜单**，
-因此最终采用两级结构（Owner 已确认）：
+日志证实 Explorer 在根命令的 `GetTitle(psiitemarray)` 中传入当前选中的文件，
+且该调用与随后的 `EnumSubCommands()` 使用同一个 COM 实例。根命令会缓存首个
+选中文件的扩展名，并只为该文件类型枚举有意义的目标格式：
 
 ```text
-文件 --右键--> 转换为 ▸ MP4 / MKV / WebM / MP3 / M4A / FLAC / WAV / OGG
+图片 --右键--> 转换为 ▸ JPG / JPEG / PNG / WEBP
+视频 --右键--> 转换为 ▸ MP4 / MKV / WebM
+音频 --右键--> 转换为 ▸ MP3 / M4A / FLAC / WAV / OGG
 ```
 
-每个格式固定使用 `closest`（最接近原始质量）：视频采用源码率且不低于
-CRF-18 等效码率，音频码率向上取整到 192/256/320k，不额外降质。
+因此 JPEG 不会再出现 MP4/MP3 等无关目标。未知扩展名不会生成空菜单项。
+子菜单仍只有两级；每个格式固定使用 `closest`（最接近原始质量）：视频采用
+源码率且不低于 CRF-18 等效码率，音频码率向上取整到 192/256/320k，
+不额外降质。
 
 ## 注册表布局
 
