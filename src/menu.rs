@@ -29,6 +29,12 @@ pub const VERB_KEY: &str = "FFContextConverter.ConvertTo";
 pub const MARKER_VALUE: &str = "FFContextConverter";
 pub const MARKER_DATA: &str = "ffctx-menu-v1";
 
+/// CLSID of the IExplorerCommand COM handler.  Must match shell-ext/src/lib.rs.
+pub const SHELL_COMMAND_CLSID: &str = "{7d4e8a31-9c62-4f1b-a3d8-526e1a9c3f07}";
+/// Name of the shell extension DLL shipped next to ffctx.exe.
+pub const SHELL_DLL_NAME: &str = "ffctx_shell.dll";
+
+
 /// Formats exposed in the menu.  The first field is the CLI argument passed
 /// to `ffctx convert`; the second is the display label.
 pub const FORMATS: &[(&str, &str)] = &[
@@ -348,62 +354,70 @@ pub fn cleanup_legacy_double_path() -> Result<()> {
             }
         }
         for probe in ["FFMenuProbe", "FFProbeSimple"] {
-            let _ = remove_owned_key(&root, &format!(r"Software\Classes\*\shell\{probe}"));
-            let _ = remove_owned_key(&root, &format!(r"Software\Classes\Directory\Background\shell\{probe}"));
+            for base in [r"Software\Classes\*\shell", r"Software\Classes\Directory\Background\shell"] {
+                let _ = root.delete_subkey_all(format!(r"{base}\{probe}"));
+            }
         }
     }
     Ok(())
 }
 
-    /// Write the whole menu tree for one registration root (`*\shell` or
-    /// `Directory\Background\shell`).
+    /// Register our IExplorerCommand COM handler on a shell path.
     ///
-    /// Windows 11 does not render nested `ExtendedSubCommandsKey` cascades
-    /// reliably, so we use ONE cascade with flattened format/quality labels.
-    /// The parent verb has an empty default and no `command`, which makes
-    /// Explorer show a flyout arrow.  Child verbs are listed directly under
-    /// `ExtendedSubCommandsKey\shell` (Microsoft's documented pattern) and
-    /// need no elevation because we register under HKCU.
-    fn install_at(root: &RegKey, parent_path: &str, exe: &Path) -> Result<()> {
-        // Replace any previous layout under our verb key.  Only our own
-        // marker-carrying key is removed; other software is untouched.
-        let _ = remove_owned_key(root, parent_path);
-        let (parent, _) = root
-            .create_subkey(parent_path)
-            .with_context(|| format!("creating {parent_path}"))?;
-        let _ = parent.delete_value("");
-        parent
-            .set_value("MUIVerb", &"转换为(&C)")
-            .with_context(|| format!("labeling {parent_path}"))?;
-        parent
-            .set_value(MARKER_VALUE, &MARKER_DATA)
-            .with_context(|| format!("marking {parent_path}"))?;
-        parent
-            .set_value("MultiSelectModel", &"Single")
-            .with_context(|| format!("setting MultiSelectModel on {parent_path}"))?;
-        // No `command` on the parent: a command would turn this into a leaf.
-        let _ = parent.delete_subkey("command");
-        drop(parent);
+    /// Windows 11's classic menu ignores static registry cascades on this
+    /// build, so we use a native COM object whose `EnumSubCommands` builds
+    /// the real three-level menu (转换为 -> format -> quality).
+    fn install_at(root: &RegKey, shell_path: &str, exe: &Path) -> Result<()> {
+        // Remove any previous static layout under our verb key.
+        let _ = remove_owned_key(root, shell_path);
 
-        // One cascade with flattened labels: "MP4 · closest", etc.
-        let children = format!(r"{parent_path}\ExtendedSubCommandsKey\shell");
-        let (children_key, _) = root.create_subkey(&children)?;
-        let _ = children_key.delete_value("");
-        drop(children_key);
+        let (verb, _) = root
+            .create_subkey(shell_path)
+            .with_context(|| format!("creating {shell_path}"))?;
+        let _ = verb.delete_value("");
+        verb.set_value("MUIVerb", &"转换为(&C)")
+            .with_context(|| format!("labeling {shell_path}"))?;
+        verb.set_value(MARKER_VALUE, &MARKER_DATA)
+            .with_context(|| format!("marking {shell_path}"))?;
+        verb.set_value("MultiSelectModel", &"Single").ok();
+        // ExplorerCommandHandler is the value Explorer uses to activate an
+        // IExplorerCommand shell extension.
+        verb.set_value("ExplorerCommandHandler", &SHELL_COMMAND_CLSID)
+            .with_context(|| format!("setting ExplorerCommandHandler on {shell_path}"))?;
+        drop(verb);
+        Ok(())
+    }
 
-        for &(format, format_label) in FORMATS {
-            for &(quality, quality_label) in QUALITIES {
-                let id = command_store_id(format, quality);
-                let path = format!(r"{children}\{id}");
-                let label = format!("{format_label} · {quality_label}");
-                verb_key(root, &path, &label, Some(&command_line(exe, format, quality)))?;
+    /// Register the COM class and copy the DLL next to the executable.
+    fn register_com(exe: &Path) -> Result<()> {
+        let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+        let dll = exe
+            .parent()
+            .unwrap_or(std::path::Path::new(r"D:\ffmpeg-context-menu-converter"))
+            .join(SHELL_DLL_NAME);
+        if !dll.exists() {
+            let source = Path::new(r"D:\ffmpeg-context-menu-converter\shell-ext\target\release")
+                .join(SHELL_DLL_NAME);
+            if source.exists() {
+                std::fs::copy(&source, &dll)
+                    .with_context(|| format!("copying {} to {}", source.display(), dll.display()))?;
             }
         }
+        let clsid_path = format!(r"Software\Classes\CLSID\{SHELL_COMMAND_CLSID}");
+        let (clsid, _) = hkcu.create_subkey(&clsid_path)?;
+        clsid.set_value("", &"ffctx 转换菜单").ok();
+        clsid.set_value(MARKER_VALUE, &MARKER_DATA).ok();
+        drop(clsid);
+        let (server, _) = hkcu.create_subkey(&format!(r"{clsid_path}\InprocServer32"))?;
+        server.set_value("", &dll.to_string_lossy().as_ref())?;
+        server.set_value("ThreadingModel", &"Apartment")?;
+        drop(server);
         Ok(())
     }
 
     pub(super) fn install(exe: &Path, scope: Scope, background: bool) -> Result<()> {
         cleanup_legacy_double_path()?;
+        register_com(exe)?;
         let root = classes_root();
         install_at(&root, &file_verb_path(scope), exe)?;
         if background {
@@ -458,14 +472,8 @@ pub fn cleanup_legacy_double_path() -> Result<()> {
             let path = file_verb_path(Scope::User).replacen(r"Software\Classes", &unique, 1);
             let hkcu = RegKey::predef(HKEY_CURRENT_USER);
             install_at(&hkcu, &path, exe).unwrap();
-            assert!(hkcu.open_subkey(format!(r"{path}\command")).is_err());
-            let id = command_store_id("mp4", "high");
-            let command: String = hkcu
-                .open_subkey(format!(r"{path}\ExtendedSubCommandsKey\shell\{id}\command"))
-                .unwrap()
-                .get_value("")
-                .unwrap();
-            assert_eq!(command, command_line(exe, "mp4", "high"));
+            let handler: String = hkcu.open_subkey(&path).unwrap().get_value("ExplorerCommandHandler").unwrap();
+            assert_eq!(handler, SHELL_COMMAND_CLSID);
             cleanup(&unique);
         }
 
@@ -507,27 +515,9 @@ pub fn cleanup_legacy_double_path() -> Result<()> {
             // touches the real menu registration.
             let parent = r"menu";
             install_at(&root, parent, exe).unwrap();
-            // Parent has no command; it must render as a flyout.
+            let handler: String = root.open_subkey(parent).unwrap().get_value("ExplorerCommandHandler").unwrap();
+            assert_eq!(handler, SHELL_COMMAND_CLSID);
             assert!(root.open_subkey(&format!(r"{parent}\command")).is_err());
-            let id = command_store_id("mp4", "high");
-            let key = root.open_subkey(&format!(r"{parent}\ExtendedSubCommandsKey\shell\{id}\command")).unwrap();
-            let command: String = key.get_value("").unwrap();
-            assert_eq!(command, command_line(exe, "mp4", "high"));
-            drop(key);
-
-            // Every flattened format/quality verb is a child of the cascade.
-            let children = format!(r"{parent}\ExtendedSubCommandsKey\shell");
-            for &(format, _) in FORMATS {
-                for &(quality, _) in QUALITIES {
-                    let id = command_store_id(format, quality);
-                    let line: String = root
-                        .open_subkey(&format!(r"{children}\{id}\command"))
-                        .unwrap()
-                        .get_value("")
-                        .unwrap();
-                    assert_eq!(line, command_line(exe, format, quality));
-                }
-            }
 
             assert!(remove_owned_key(&root, &parent).unwrap());
             assert!(root.open_subkey(&parent).is_err());

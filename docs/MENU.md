@@ -14,48 +14,41 @@ ffctx uninstall-menu                     # 删除所有本工具注册的键
 
 v1 只支持 `--scope user`（默认值）；传入其它 scope 会报错。
 
-## 菜单层级（v1.2 单级级联布局）
+## 菜单层级（v2 IExplorerCommand 原生三级菜单）
 
-Windows 11 的资源管理器不会渲染之前尝试的两级嵌套级联或 `SubCommands`
-子菜单。v1.2 改用微软文档推荐的**单层** `ExtendedSubCommandsKey`：
-顶层 `转换为` 没有默认命令，因此会显示箭头并展开子菜单；所有格式与质量
-组合扁平化为子菜单的一级条目。
+Windows 11 此版本不渲染任何静态注册表级联（`ExtendedSubCommandsKey` /
+`SubCommands`），因此 v2 改用原生 COM 扩展 `ffctx_shell.dll`，实现
+`IExplorerCommand::EnumSubCommands`，由 Explorer 直接枚举出真正的三级菜单：
 
 ```text
-文件 --右键--> 转换为(C) ▸
-                 ├─ MP4 · 最接近原始质量
-                 ├─ MP4 · 低质量
-                 ├─ MP4 · 中等质量
-                 ├─ MP4 · 高质量
-                 ├─ MKV · ...
-                 └─ ...（共 8 种格式 × 4 种质量 = 32 项）
+文件 --右键--> 转换为 ▸ 格式 ▸ 质量
+                 ├─ MP4  ▸ 最接近原始质量 / 低质量 / 中等质量 / 高质量
+                 ├─ MKV  ▸ ...
+                 └─ ...（8 种格式 × 4 种质量）
 ```
 
 ## 注册表布局
 
-所有路径相对于 `HKEY_CURRENT_USER`，`{VERB}` = `FFContextConverter.ConvertTo`：
+所有路径相对于 `HKEY_CURRENT_USER`：
 
 ```text
-Software\Classes\*\shell\{VERB}
-    (Default) = (未设置)
+Software\Classes\*\shell\FFContextConverter.ConvertTo
     MUIVerb = 转换为(&C)
+    ExplorerCommandHandler = {7D4E8A31-9C62-4F1B-A3D8-526E1A9C3F07}
     FFContextConverter = ffctx-menu-v1
-    MultiSelectModel = Single
-    ExtendedSubCommandsKey\shell
-        FFContextConverter.mp4.closest
-            MUIVerb = MP4 · 最接近原始质量
-            command\(Default) = "<exe>" convert --% "%1" mp4 closest
-        ...（32 个扁平条目）
+
+Software\Classes\CLSID\{7D4E8A31-9C62-4F1B-A3D8-526E1A9C3F07}
+    (Default) = ffctx 转换菜单
+    InprocServer32\(Default) = <安装目录>fctx_shell.dll
+    InprocServer32\ThreadingModel = Apartment
 ```
 
-`--directory-background` 时使用相同布局，路径改为
-`Software\Classes\Directory\Background\shell\{VERB}`。
+`--directory-background` 时也会在
+`Software\Classes\Directory\Background\shell\FFContextConverter.ConvertTo`
+注册同一个 COM handler。
 
-命令中的 `--%` 让 Windows 命令行解析器停止解释后续参数，`"%1"` 由 Explorer
-替换为选中的文件路径并保留引号。输出写在输入文件同目录、同文件名、换成目标扩展名。
-
-安装时会自动清理旧版错误写入的
-`Software\Classes\Software\Classes\...` 键（仅删除带本工具标记的键）。
+安装时自动清理旧版静态键、探测键、CommandStore 键和错误双重路径键。
+命令通过 `ffctx convert --% "%1" <format> <quality>` 执行，输出写在输入文件同目录。
 
 ## 已知限制
 
