@@ -144,10 +144,25 @@ impl CommandNode {
 }
 
 fn exe_path() -> PathBuf {
-    let dll = std::env::current_exe().unwrap_or_default();
-    dll.parent()
-        .unwrap_or(std::path::Path::new(r"D:\ffmpeg-context-menu-converter"))
-        .join("ffctx-v1.0.0.exe")
+    // This DLL runs inside explorer.exe, so current_exe() is Explorer — not
+    // our CLI.  The installer writes ffctx-exe-path.txt beside this DLL;
+    // prefer it over the legacy hard-coded development directory.
+    let fallback = || {
+        std::env::current_exe()
+            .ok()
+            .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+            .unwrap_or_else(|| PathBuf::from(r"D:\ffmpeg-context-menu-converter"))
+            .join("ffctx-v1.0.0.exe")
+    };
+    let dll = std::env::current_exe()
+        .ok()
+        .and_then(|path| path.parent().map(|parent| parent.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from(r"D:\ffmpeg-context-menu-converter"));
+    let marker = dll.join("ffctx-exe-path.txt");
+    match std::fs::read_to_string(&marker) {
+        Ok(text) if !text.trim().is_empty() => PathBuf::from(text.trim()),
+        _ => fallback(),
+    }
 }
 
 impl IExplorerCommand_Impl for CommandNode_Impl {
