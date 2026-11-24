@@ -221,13 +221,15 @@ pub fn run_menu_command(args: &[OsString]) -> Result<()> {
 #[cfg(windows)]
 mod registry {
     use super::*;
-    use winreg::enums::{HKEY_CURRENT_USER, KEY_READ, KEY_WRITE};
+    use winreg::enums::HKEY_CURRENT_USER;
     use winreg::RegKey;
 
+    /// Root for the full HKCU-relative paths returned by `file_verb_path`
+    /// and `background_verb_path`.  These paths already include
+    /// `Software\Classes`; opening `Software\Classes` here as well would
+    /// create a doubled `Software\Classes\Software\Classes\...` key.
     fn classes_root() -> RegKey {
         RegKey::predef(HKEY_CURRENT_USER)
-            .open_subkey_with_flags(r"Software\Classes", KEY_READ | KEY_WRITE)
-            .expect("HKCU\\Software\\Classes must exist on Windows")
     }
 
     /// Create a verb key with a localized label and an empty default value.
@@ -376,6 +378,27 @@ mod registry {
 
         fn cleanup(unique: &str) {
             let _ = RegKey::predef(HKEY_CURRENT_USER).delete_subkey_all(unique);
+        }
+
+        #[test]
+        fn install_uses_full_hkcu_paths() {
+            // Regression: install once wrote to
+            // Software\Classes\Software\Classes\... because classes_root()
+            // was opened at Software\Classes while the path helpers already
+            // contain that prefix. install_at must treat paths as
+            // HKCU-relative, exactly like production classes_root().
+            let exe = Path::new(r"C:\tools\ffctx.exe");
+            let (_, unique) = test_root();
+            let path = file_verb_path(Scope::User).replacen(r"Software\Classes", &unique, 1);
+            let hkcu = RegKey::predef(HKEY_CURRENT_USER);
+            install_at(&hkcu, &path, exe).unwrap();
+            let command: String = hkcu
+                .open_subkey(format!(r"{path}\ExtendedSubCommandsKey\shell\mp4\command"))
+                .unwrap()
+                .get_value("")
+                .unwrap();
+            assert_eq!(command, command_line(exe, "mp4", DEFAULT_QUALITY));
+            cleanup(&unique);
         }
 
         #[test]
