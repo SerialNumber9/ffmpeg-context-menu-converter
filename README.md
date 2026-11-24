@@ -31,6 +31,7 @@ ffctx uninstall-menu                       # 移除本工具注册的菜单项�
 - [CLI 用法](docs/CLI.md)
 - [Windows 右键菜单安装器](docs/MENU.md)
 - [发布构建指南](docs/BUILD.md)
+- [ffctx 安装程序（含 ffmpeg 检测与安装）](docs/INSTALLER.md)
 - [第一版验收清单](docs/ACCEPTANCE.md)
 - [故障排查](docs/TROUBLESHOOT.md)
 - [v1 架构设计](docs/ARCHITECTURE.md)
