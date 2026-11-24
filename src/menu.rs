@@ -283,61 +283,127 @@ mod registry {
         }
     }
 
+
+/// Prefix for HKCU CommandStore verbs used by our SubCommands cascade.
+const COMMAND_STORE_PREFIX: &str = "FFContextConverter";
+
+/// Stable verb id for a format/quality pair, e.g. `FFContextConverter.mp4.high`.
+fn command_store_id(format: &str, quality: &str) -> String {
+    format!("{COMMAND_STORE_PREFIX}.{format}.{quality}")
+}
+
+/// All CommandStore verb ids registered by this installer.
+fn command_store_ids() -> Vec<String> {
+    let mut ids = Vec::new();
+    for &(format, _) in FORMATS {
+        for &(quality, _) in QUALITIES {
+            ids.push(command_store_id(format, quality));
+        }
+    }
+    ids
+}
+
+/// HKCU path holding our CommandStore verbs.  `SubCommands` resolves these
+/// ids under `HKCU\Software\Classes\<id>\shell\<id>`; no admin is needed.
+fn command_store_verb_path(id: &str) -> String {
+    format!(r"Software\Classes\{id}\shell\{id}")
+}
+
+/// Register every format/quality pair as a static verb in the HKCU
+/// CommandStore.  Labels are flattened ("MP4 · 高质量") because nested static
+/// cascades are unreliable on Windows 11.
+fn install_command_store(root: &RegKey, exe: &Path) -> Result<()> {
+    for &(format, format_label) in FORMATS {
+        for &(quality, quality_label) in QUALITIES {
+            let id = command_store_id(format, quality);
+            let path = command_store_verb_path(&id);
+            let label = format!("{format_label} · {quality_label}");
+            verb_key(root, &path, &label, Some(&command_line(exe, format, quality)))?;
+        }
+    }
+    Ok(())
+}
+
+/// Remove the stale doubled-prefix keys created by the earlier broken
+/// installer (`Software\Classes\Software\Classes\...`).  This cleanup is
+/// deliberately narrow: it only touches our own marker-carrying key tree.
+pub fn cleanup_legacy_double_path() -> Result<()> {
+    #[cfg(windows)]
+    {
+        let root = RegKey::predef(HKEY_CURRENT_USER);
+        for path in [
+            r"Software\Classes\Software\Classes\*\shell\FFContextConverter.ConvertTo",
+            r"Software\Classes\Software\Classes\Directory\Background\shell\FFContextConverter.ConvertTo",
+        ] {
+            remove_owned_key(&root, path)?;
+        }
+    }
+    Ok(())
+}
+
     /// Write the whole menu tree for one registration root (`*\shell` or
     /// `Directory\Background\shell`).
+    ///
+    /// Windows 11's Explorer does not reliably render static nested
+    /// `ExtendedSubCommandsKey` cascades.  To guarantee the menu is usable we
+    /// register TWO things:
+    ///
+    /// 1. A normal top-level verb whose default value is the displayed label
+    ///    and whose `command` converts to MP4 with `closest` quality.  This
+    ///    alone makes "转换为" clickable on every Windows version.
+    /// 2. A `SubCommands` cascade listing HKCU-registered verbs from our own
+    ///    `CommandStore` tree.  Each entry is a flattened "format · quality"
+    ///    label so no second-level cascade is needed.  `SubCommands` is the
+    ///    documented static cascade mechanism and works in current Explorer.
     fn install_at(root: &RegKey, parent_path: &str, exe: &Path) -> Result<()> {
-        // Parent "转换为" menu: no default command, owns the format cascade.
+        // Top-level verb: explicit default label + direct command.
+        // A non-empty default value is required for a clickable leaf verb.
         let (parent, _) = root
             .create_subkey(parent_path)
             .with_context(|| format!("creating {parent_path}"))?;
-        // Cascade parents must have NO default value (not even an empty
-        // REG_SZ).  Setting an empty default and then adding subkeys marks the
-        // key for deletion on Windows (ERROR_KEY_DELETED / ERROR_ACCESS_DENIED).
         parent
-            .set_value("MUIVerb", &"转换为(&C)")
+            .set_value("", &"转换为(&C)")
             .with_context(|| format!("labeling {parent_path}"))?;
         parent
             .set_value(MARKER_VALUE, &MARKER_DATA)
             .with_context(|| format!("marking {parent_path}"))?;
+        parent
+            .set_value("MultiSelectModel", &"Single")
+            .with_context(|| format!("setting MultiSelectModel on {parent_path}"))?;
+        let (cmd_key, _) = parent
+            .create_subkey("command")
+            .with_context(|| format!(r"creating {parent_path}\command"))?;
+        cmd_key
+            .set_value("", &command_line(exe, "mp4", DEFAULT_QUALITY))
+            .with_context(|| format!("setting command on {parent_path}"))?;
+        drop(cmd_key);
         drop(parent);
 
-        // First cascade level: formats.  Each format has a direct command so
-        // clicking it (without expanding the quality submenu) converts with
-        // the default `closest` quality, even where nested cascades fail.
-        let formats_path = format!(r"{parent_path}\ExtendedSubCommandsKey\shell");
-        let (formats_key, _) = root.create_subkey(&formats_path)?;
-        drop(formats_key);
+        // Build the CommandStore verbs once, under HKCU\Software\Classes so
+        // no elevation is needed.  Each verb id is owned by our marker and
+        // carries a flattened label such as "MP4 · high".
+        install_command_store(root, exe)?;
 
-        for &(format, label) in FORMATS {
-            let format_path = format!(r"{formats_path}\{format}");
-            verb_key(
-                root,
-                &format_path,
-                label,
-                Some(&command_line(exe, format, DEFAULT_QUALITY)),
-            )?;
-
-            // Second cascade level: qualities.  Nested
-            // ExtendedSubCommandsKey gives Explorer a format -> quality menu
-            // on versions that support nested static cascades.
-            let qualities_path = format!(r"{format_path}\ExtendedSubCommandsKey\shell");
-            let (qualities_key, _) = root.create_subkey(&qualities_path)?;
-            drop(qualities_key);
-
-            for &(quality, quality_label) in QUALITIES {
-                let quality_path = format!(r"{qualities_path}\{quality}");
-                verb_key(
-                    root,
-                    &quality_path,
-                    quality_label,
-                    Some(&command_line(exe, format, quality)),
-                )?;
-            }
-        }
+        // SubCommands cascade: parent has an empty default, MUIVerb, and a
+        // semicolon-terminated list of our CommandStore verb ids.
+        let sub_path = format!(r"{parent_path}\formats");
+        let (sub, _) = root
+            .create_subkey(&sub_path)
+            .with_context(|| format!("creating {sub_path}"))?;
+        let _ = sub.delete_value("");
+        sub.set_value("MUIVerb", &"选择格式与质量(&F)")
+            .with_context(|| format!("labeling {sub_path}"))?;
+        let ids = command_store_ids().join(";") + ";";
+        sub.set_value("SubCommands", &ids)
+            .with_context(|| format!("setting SubCommands on {sub_path}"))?;
+        sub.set_value(MARKER_VALUE, &MARKER_DATA)
+            .with_context(|| format!("marking {sub_path}"))?;
+        drop(sub);
         Ok(())
     }
 
     pub(super) fn install(exe: &Path, scope: Scope, background: bool) -> Result<()> {
+        cleanup_legacy_double_path()?;
         let root = classes_root();
         install_at(&root, &file_verb_path(scope), exe)?;
         if background {
@@ -393,11 +459,17 @@ mod registry {
             let hkcu = RegKey::predef(HKEY_CURRENT_USER);
             install_at(&hkcu, &path, exe).unwrap();
             let command: String = hkcu
-                .open_subkey(format!(r"{path}\ExtendedSubCommandsKey\shell\mp4\command"))
+                .open_subkey(format!(r"{path}\command"))
                 .unwrap()
                 .get_value("")
                 .unwrap();
             assert_eq!(command, command_line(exe, "mp4", DEFAULT_QUALITY));
+            let sub: String = hkcu
+                .open_subkey(format!(r"{path}\formats"))
+                .unwrap()
+                .get_value("SubCommands")
+                .unwrap();
+            assert_eq!(sub, command_store_ids().join(";") + ";");
             cleanup(&unique);
         }
 
@@ -439,28 +511,29 @@ mod registry {
             // touches the real menu registration.
             let parent = r"menu";
             install_at(&root, parent, exe).unwrap();
-            let quality = format!(
-                r"{parent}\ExtendedSubCommandsKey\shell\mp4\ExtendedSubCommandsKey\shell\high"
-            );
-            let key = root.open_subkey(&format!(r"{quality}\command")).unwrap();
+            let key = root.open_subkey(&format!(r"{parent}\command")).unwrap();
+            let command: String = key.get_value("").unwrap();
+            assert_eq!(command, command_line(exe, "mp4", DEFAULT_QUALITY));
+            drop(key);
+            let id = command_store_id("mp4", "high");
+            let key = root.open_subkey(&format!(r"{}\command", command_store_verb_path(&id))).unwrap();
             let command: String = key.get_value("").unwrap();
             assert_eq!(command, command_line(exe, "mp4", "high"));
             drop(key);
 
-            // Every format has a direct closest-quality command and all four
-            // quality children with the right command lines.
+            // SubCommands lists every flattened format/quality verb.
+            let sub: String = root
+                .open_subkey(&format!(r"{parent}\formats"))
+                .unwrap()
+                .get_value("SubCommands")
+                .unwrap();
+            let ids = command_store_ids().join(";") + ";";
+            assert_eq!(sub, ids);
             for &(format, _) in FORMATS {
-                let direct: String = root
-                    .open_subkey(format!(r"{parent}\ExtendedSubCommandsKey\shell\{format}\command"))
-                    .unwrap()
-                    .get_value("")
-                    .unwrap();
-                assert_eq!(direct, command_line(exe, format, DEFAULT_QUALITY));
                 for &(quality, _) in QUALITIES {
+                    let id = command_store_id(format, quality);
                     let line: String = root
-                        .open_subkey(format!(
-                            r"{parent}\ExtendedSubCommandsKey\shell\{format}\ExtendedSubCommandsKey\shell\{quality}\command"
-                        ))
+                        .open_subkey(&format!(r"{}\command", command_store_verb_path(&id)))
                         .unwrap()
                         .get_value("")
                         .unwrap();

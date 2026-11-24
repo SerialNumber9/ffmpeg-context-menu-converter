@@ -14,63 +14,61 @@ ffctx uninstall-menu                     # 删除所有本工具注册的键
 
 v1 只支持 `--scope user`（默认值）；传入其它 scope 会报错。
 
-## 菜单层级
+## 菜单层级（v1.1 可靠布局）
+
+Windows 11 的资源管理器对静态嵌套 `ExtendedSubCommandsKey` 支持不稳定。
+为保证菜单真正可用，v1.1 改为：
 
 ```text
-文件 --右键--> 转换为
-                 ├─ MP4        ← 直接点击 = closest 质量
-                 │    └─ 最接近原始质量 / 低质量 / 中等质量 / 高质量
-                 ├─ MKV
-                 ├─ WebM
-                 ├─ MP3
-                 ├─ M4A
-                 ├─ FLAC
-                 ├─ WAV
-                 └─ OGG
+文件 --右键--> 转换为(&C)        ← 直接点击：MP4 / closest
+                 └─ 选择格式与质量
+                      ├─ MP4 · 最接近原始质量
+                      ├─ MP4 · 低质量
+                      ├─ MP4 · 中等质量
+                      ├─ MP4 · 高质量
+                      ├─ MKV · ...
+                      └─ ...（共 8 种格式 × 4 种质量 = 32 项）
 ```
 
-Windows 资源管理器对静态注册表的级联菜单支持依赖 `ExtendedSubCommandsKey`。
-我们嵌套了两层该键，以实现"转换为 → 格式 → 质量"三级结构。部分 Windows 版本
-不会展开第二层嵌套级联；因此每个格式项本身也带有一个 `command` 默认值，
-点击格式项即使用默认 `closest` 质量转换，不悬停展开质量子菜单也能工作。
+顶层 `转换为` 自身就是一个普通静态动词（有默认值和 `command`），因此即使
+子菜单完全不显示，点击它也能完成默认转换。子菜单使用 `SubCommands`
+加 HKCU `CommandStore` 注册，所有质量选项扁平化为一级条目，避免不可靠的
+三级级联。
 
 ## 注册表布局
 
 所有路径相对于 `HKEY_CURRENT_USER`，`{VERB}` = `FFContextConverter.ConvertTo`：
-级联父键（`{VERB}`、各 `ExtendedSubCommandsKey\shell`）的默认值保持
-"(数值未设置)"，这是 Windows 级联菜单的要求。
 
 ```text
 Software\Classes\*\shell\{VERB}
-    MUIVerb = 转换为(&C)
-    FFContextConverter = ffctx-menu-v1        (所有权标记)
-    ExtendedSubCommandsKey\shell
-        mp4
-            MUIVerb = MP4
-            MultiSelectModel = Single
-            FFContextConverter = ffctx-menu-v1
-            command\(Default) = "<exe>" convert --% "%1" mp4 closest
-            ExtendedSubCommandsKey\shell
-                closest | low | medium | high
-                    MUIVerb = 最接近原始质量 | 低质量 | 中等质量 | 高质量
-                    command\(Default) = "<exe>" convert --% "%1" mp4 <quality>
-        ... (每个格式重复)
+    (Default) = 转换为(&C)
+    FFContextConverter = ffctx-menu-v1
+    MultiSelectModel = Single
+    command\(Default) = "<exe>" convert --% "%1" mp4 closest
+    formats
+        MUIVerb = 选择格式与质量(&F)
+        SubCommands = FFContextConverter.mp4.closest;FFContextConverter.mp4.low;...
+        (Default) = (未设置)
+
+Software\Classes\FFContextConverter.mp4.high\shell\FFContextConverter.mp4.high
+    MUIVerb = MP4 · 高质量
+    FFContextConverter = ffctx-menu-v1
+    command\(Default) = "<exe>" convert --% "%1" mp4 high
 ```
 
 `--directory-background` 时使用相同布局，路径改为
 `Software\Classes\Directory\Background\shell\{VERB}`。
 
 命令中的 `--%` 让 Windows 命令行解析器停止解释后续参数，`"%1"` 由 Explorer
-替换为选中的文件路径并保留引号，避免路径中的空格或特殊字符造成参数注入。
-`src/cli.rs` 的解析器也接受这个字面量 `--%` token（在 `convert` 参数中忽略它），
-因此注册的命令即使被直接传给 `ffctx`（例如测试或调试）也能正常解析。
-`ffctx convert` 的输出写在输入文件同目录、同文件名、换成目标扩展名。
+替换为选中的文件路径并保留引号。输出写在输入文件同目录、同文件名、换成目标扩展名。
+
+安装时会自动清理旧版错误写入的
+`Software\Classes\Software\Classes\...` 键（仅删除带本工具标记的键）。
 
 ## 已知限制
 
 - 只注册 HKCU，当前用户之外的账户看不到菜单。
-- 静态级联菜单的层级深度依赖资源管理器版本；不被支持时质量子菜单可能不显示，
-  但点击格式项仍会以 `closest` 质量转换。
+- 子菜单依赖 `SubCommands`；若系统未展开子菜单，点击顶层 `转换为` 仍会以 MP4 / closest 转换。
 - 多选文件时 Windows 不会同时传入多个路径；`MultiSelectModel = Single` 明确
   禁用多选。
 - 安装/卸载后资源管理器可能需要刷新（重新打开窗口或注销登录）才显示新菜单。
