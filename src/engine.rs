@@ -47,6 +47,13 @@ pub fn convert(options: &ConvertOptions<'_>) -> Result<std::path::PathBuf, Strin
         .ok_or_else(|| "ffmpeg not found; install ffmpeg or add it to PATH".to_string())?;
     let info = probe::probe_for_conversion(options.input, options.verbose);
     let source = probe::source_kind(options.input, &info);
+    if format.kind == Kind::Audio && source == "video" && info.video.is_some() && info.audio.is_none() {
+        return Err(format!(
+            "'{}' has no audio track; cannot extract audio to {}",
+            options.input.display(),
+            format.name
+        ));
+    }
     let output = paths::resolve_output(
         options.output,
         options.input,
@@ -386,6 +393,26 @@ mod tests {
         assert!(a.contains(&"libmp3lame".to_string()));
         assert!(a.contains(&"-vn".to_string()));
         assert!(!a.iter().any(|x| x == "libx264"));
+    }
+
+    #[test]
+    fn video_to_audio_drops_video_stream() {
+        let fmt = formats::find("mp3").unwrap();
+        let cmd = build_command(
+            Path::new("ffmpeg"),
+            Path::new("in.mp4"),
+            Path::new("in.mp3"),
+            fmt,
+            Quality::Closest,
+            &rich_info(),
+            None,
+            false,
+        );
+        let a = args(&cmd);
+        assert!(a.contains(&"-vn".to_string()));
+        assert!(a.contains(&"libmp3lame".to_string()));
+        assert!(a.contains(&"256000".to_string()));
+        assert!(!a.iter().any(|x| x == "libx264" || x == "-c:s"));
     }
 
     #[test]

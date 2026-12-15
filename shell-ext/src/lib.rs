@@ -167,6 +167,12 @@ const VIDEO_FORMATS: &[(&str, &str)] = &[
     ("mp4", "MP4"),
     ("mkv", "MKV"),
     ("webm", "WebM"),
+    // Video -> audio: extract the audio track (ffctx adds `-vn`).
+    ("mp3", "MP3（提取音频）"),
+    ("m4a", "M4A（提取音频）"),
+    ("flac", "FLAC（提取音频）"),
+    ("wav", "WAV（提取音频）"),
+    ("ogg", "OGG（提取音频）"),
 ];
 
 const AUDIO_FORMATS: &[(&str, &str)] = &[

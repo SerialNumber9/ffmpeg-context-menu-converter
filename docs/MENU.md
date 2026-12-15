@@ -22,7 +22,7 @@ v1 只支持 `--scope user`（默认值）；传入其它 scope 会报错。
 
 ```text
 图片 --右键--> 转换为 ▸ JPG / JPEG / PNG / WEBP
-视频 --右键--> 转换为 ▸ MP4 / MKV / WebM
+视频 --右键--> 转换为 ▸ MP4 / MKV / WebM / MP3 / M4A / FLAC / WAV / OGG（后五项为提取音频）
 音频 --右键--> 转换为 ▸ MP3 / M4A / FLAC / WAV / OGG
 ```
 
