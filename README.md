@@ -24,7 +24,20 @@ ffctx install-menu --directory-background   # 额外注册文件夹空白处右�
 ffctx uninstall-menu                       # 移除本工具注册的菜单项（幂等）
 ```
 
-菜单结构为「转换为 → 格式（MP4/MKV/WebM/MP3/M4A/FLAC/WAV/OGG）→ 质量（最接近原始质量/低/中/高）」；直接点击格式项使用 `closest`。安装器只写当前用户的注册表，卸载只删除带本工具标记的键。完整说明见 [docs/MENU.md](docs/MENU.md)。
+菜单按源文件类型自动过滤，结构为两级菜单（直接点击目标格式默认使用 `closest` 质量）：
+
+- **图片**：`转换为 → JPG / JPEG / PNG / WEBP`
+- **视频**：`转换为 → MP4 / MKV / WebM / MP3 / M4A / FLAC / WAV / OGG`（后五项为提取音频）
+- **音频**：`转换为 → MP3 / M4A / FLAC / WAV / OGG`
+
+安装器只写当前用户注册表，卸载只删除带本工具标记的键。完整说明见 [docs/MENU.md](docs/MENU.md)。
+
+## 项目结构
+
+- `src/`：`ffctx` 核心 CLI、格式/质量策略、ffmpeg 调用引擎与菜单安装器
+- `shell-ext/`：Windows 资源管理器 COM `IExplorerCommand` 右键菜单扩展（`ffctx_shell.dll`）
+- `installer/`：`ffctx-setup` 安装程序（含 `ffmpeg` 检测与自动安装，见 [docs/INSTALLER.md](docs/INSTALLER.md)）
+- `docs/`：CLI、右键菜单、构建与架构文档
 
 ## 文档索引
 

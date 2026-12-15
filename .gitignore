@@ -1,5 +1,8 @@
 /target/
-*.exe
 shell-ext/target/
 installer/target/
-ffctx_shell.log
+*.exe
+*.dll
+*.pdb
+*.log
+
